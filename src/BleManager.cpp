@@ -11,9 +11,13 @@
 #include <Preferences.h>
 #include <esp_system.h>
 #include <mbedtls/md.h>
+#include <mbedtls/gcm.h>
 
 #include "AlertManager.h"
 #include "ConfigManager.h"
+#include "DiagnosticMode.h"
+#include "DiagnosticSelection.h"
+#include "ObdPidCatalog.h"
 #include "Version.h"
 
 namespace {
@@ -30,6 +34,12 @@ static constexpr char UUID_METRIC_SCHEMA[] = "f0a0b108-9c4e-4b7a-9d1e-2f6c8a3b00
 static constexpr char UUID_AUTH_CHALLENGE[] = "f0a0b109-9c4e-4b7a-9d1e-2f6c8a3b0001";
 static constexpr char UUID_HISTORY_STATE[] = "f0a0b10a-9c4e-4b7a-9d1e-2f6c8a3b0001";
 static constexpr char UUID_METRIC_COLOR_RULES[] = "f0a0b10b-9c4e-4b7a-9d1e-2f6c8a3b0001";
+static constexpr char UUID_SETTINGS_DATA[] = "f0a0b10c-9c4e-4b7a-9d1e-2f6c8a3b0001";
+static constexpr size_t SETTINGS_LIMIT = 4096;
+enum SettingsSection : uint8_t {
+    SETTINGS_CONFIG = 1, SETTINGS_CHECKS, SETTINGS_OBD, SETTINGS_WIFI, SETTINGS_RESET, SETTINGS_RESTART,
+    SETTINGS_FORGET_PHONE, SETTINGS_FIRMWARE
+};
 static constexpr uint16_t HISTORY_CAPACITY = 1800;
 static constexpr uint32_t SAMPLE_INTERVAL_MS = 1000;
 static constexpr uint32_t HISTORY_RETRY_MS = 5000;
@@ -125,6 +135,13 @@ class ChallengeCallbacks : public NimBLECharacteristicCallbacks {
     void onRead(NimBLECharacteristic *) override
     {
         if (s_manager != nullptr) s_manager->on_challenge_read();
+    }
+};
+
+class SettingsCallbacks : public NimBLECharacteristicCallbacks {
+    void onRead(NimBLECharacteristic *) override
+    {
+        if (s_manager != nullptr) s_manager->on_settings_read();
     }
 };
 
@@ -257,6 +274,9 @@ bool BleManager::begin()
     alerts_characteristic_ = service->createCharacteristic(UUID_ALERTS, NIMBLE_PROPERTY::NOTIFY);
     summary_characteristic_ = service->createCharacteristic(UUID_SUMMARY, NIMBLE_PROPERTY::NOTIFY);
 
+    settings_characteristic_ = service->createCharacteristic(UUID_SETTINGS_DATA, NIMBLE_PROPERTY::READ);
+    settings_characteristic_->setCallbacks(new SettingsCallbacks());
+
     fill_device_info_();
     service->start();
 
@@ -300,7 +320,28 @@ void BleManager::handle()
 {
     lock_();
     refresh_advertising_();
+    if (settings_restart_pending_ && static_cast<int32_t>(millis() - settings_restart_at_) >= 0) {
+        settings_restart_pending_ = false;
+        ESP.restart();
+    }
+    if (settings_forget_pending_) {
+        if (static_cast<int32_t>(millis() - settings_forget_at_) < 0) {
+            unlock_();
+            return;
+        }
+        settings_forget_pending_ = false;
+        finish_forget_phone_();
+        const auto peers = server_->getPeerDevices();
+        unlock_();
+        for (const auto peer : peers) server_->disconnect(peer);
+        return;
+    }
     if (!connected_ || !authenticated_) {
+        unlock_();
+        return;
+    }
+    if (settings_command_size_ != 0) handle_settings_();
+    if (settings_forget_pending_) {
         unlock_();
         return;
     }
@@ -324,6 +365,7 @@ void BleManager::handle()
 void BleManager::on_connect()
 {
     lock_();
+    clear_settings_();
     connected_ = true;
     authenticated_ = false;
     challenge_valid_ = false;
@@ -343,6 +385,12 @@ void BleManager::on_connect()
 void BleManager::on_disconnect()
 {
     lock_();
+    if (settings_forget_pending_) {
+        settings_forget_pending_ = false;
+        connected_ = false;
+        finish_forget_phone_();
+    }
+    clear_settings_();
     connected_ = false;
     authenticated_ = false;
     challenge_valid_ = false;
@@ -399,27 +447,37 @@ BlePairingStatus BleManager::pairing_status()
 BleForgetResult BleManager::forget_phone(const char *expected_owner_id)
 {
     lock_();
-    if (!paired_) {
+    const auto result = remove_phone_token_(expected_owner_id);
+    if (result != BleForgetResult::OK) {
         unlock_();
-        return BleForgetResult::NOT_PAIRED;
+        return result;
     }
+    finish_forget_phone_();
+    const auto peers = server_->getPeerDevices();
+    unlock_();
+    // Disconnect вызывает on_disconnect, поэтому здесь мьютекс уже отпущен
+    for (const auto peer : peers) server_->disconnect(peer);
+    return result;
+}
+
+BleForgetResult BleManager::remove_phone_token_(const char *expected_owner_id)
+{
+    if (!paired_) return BleForgetResult::NOT_PAIRED;
     char owner[17];
     if (!owner_id_(owner) || expected_owner_id == nullptr || strcmp(owner, expected_owner_id) != 0) {
-        unlock_();
         return BleForgetResult::STALE_OWNER;
     }
     Preferences preferences;
-    if (!preferences.begin("kanvex_ble", false)) {
-        unlock_();
-        return BleForgetResult::STORAGE_ERROR;
-    }
+    if (!preferences.begin("kanvex_ble", false)) return BleForgetResult::STORAGE_ERROR;
     const bool removed = preferences.remove("token");
     preferences.end();
-    if (!removed) {
-        unlock_();
-        return BleForgetResult::STORAGE_ERROR;
-    }
+    return removed ? BleForgetResult::OK : BleForgetResult::STORAGE_ERROR;
+}
+
+void BleManager::finish_forget_phone_()
+{
     send_event_(EVENT_TOKENS_CLEARED, 0);
+    clear_settings_();
     paired_ = false;
     authenticated_ = false;
     challenge_valid_ = false;
@@ -432,12 +490,6 @@ BleForgetResult BleManager::forget_phone(const char *expected_owner_id)
     summary_stream_active_ = false;
     summary_pending_index_ = -1;
     fill_device_info_();
-    const auto peers = server_->getPeerDevices();
-    unlock_();
-    // Disconnect вызывает on_disconnect, поэтому здесь мьютекс уже отпущен
-    for (const auto peer : peers) server_->disconnect(peer);
-    refresh_advertising_(true);
-    return BleForgetResult::OK;
 }
 
 void BleManager::fill_device_info_()
@@ -492,8 +544,23 @@ void BleManager::on_control_write(const uint8_t *data, size_t length)
     if (data == nullptr || length == 0 || length > PROTOCOL_CONTROL_MAX_LEN) return;
     lock_();
     const uint8_t opcode = data[0];
+    if (settings_forget_pending_) {
+        unlock_();
+        return;
+    }
     if (command_requires_auth_(opcode) && !authenticated_) {
         send_status_(opcode, RESULT_AUTH_REQUIRED);
+        unlock_();
+        return;
+    }
+
+    if (opcode >= OP_SETTINGS_OPEN && opcode <= OP_SETTINGS_APPLY) {
+        if (settings_command_size_ != 0) {
+            send_status_(opcode, RESULT_BUSY);
+        } else {
+            memcpy(settings_command_, data, length);
+            settings_command_size_ = length;
+        }
         unlock_();
         return;
     }
@@ -695,6 +762,189 @@ void BleManager::on_control_write(const uint8_t *data, size_t length)
             break;
     }
     unlock_();
+}
+
+void BleManager::clear_settings_()
+{
+    settings_buffer_.clear();
+    settings_section_ = 0;
+    settings_command_size_ = 0;
+    settings_output_size_ = 0;
+    settings_writing_ = false;
+}
+
+void BleManager::on_settings_read()
+{
+    lock_();
+    settings_characteristic_->setValue(settings_output_, authenticated_ ? settings_output_size_ : 0);
+    unlock_();
+}
+
+uint8_t BleManager::open_settings_(uint8_t section, bool writing, uint32_t &extra)
+{
+    const bool valid_section = writing
+        ? section >= SETTINGS_CONFIG && section <= SETTINGS_FORGET_PHONE
+        : (section >= SETTINGS_CONFIG && section <= SETTINGS_WIFI) || section == SETTINGS_FIRMWARE;
+    if (!valid_section) {
+        return RESULT_BAD_ARGS;
+    }
+
+    settings_section_ = section;
+    settings_writing_ = writing;
+    if (writing) {
+        if (section == SETTINGS_WIFI) {
+            esp_fill_random(settings_nonce_, sizeof(settings_nonce_));
+            memcpy(settings_output_, settings_nonce_, sizeof(settings_nonce_));
+            settings_output_size_ = sizeof(settings_nonce_);
+        }
+        return RESULT_OK;
+    }
+
+    JsonDocument doc;
+    String json;
+    switch (section) {
+        case SETTINGS_CONFIG:
+            if (deserializeJson(doc, config.to_json())) return RESULT_BUSY;
+            doc.remove("wifi");
+            break;
+        case SETTINGS_CHECKS:
+            json = alert_manager.checks_to_json();
+            break;
+        case SETTINGS_OBD:
+            diagnostic_mode_touch(millis());
+            doc.to<JsonObject>();
+            for (uint16_t pid = 1; pid <= DIAGNOSTIC_MAX_PID; ++pid) {
+                if ((pid & 0x1F) == 0 || !obd_pid_catalog.supports(pid)) continue;
+                char key[3];
+                snprintf(key, sizeof(key), "%02X", static_cast<unsigned>(pid));
+                doc[key] = diagnostic_selection.pid_enabled(pid);
+            }
+            break;
+        case SETTINGS_WIFI:
+            doc["ssid"] = config.get_str("wifi", "ssid");
+            break;
+        case SETTINGS_FIRMWARE:
+            doc["version"] = FW_VERSION;
+            doc["ssid"] = config.get_str("wifi", "ssid");
+            break;
+    }
+    if (!doc.isNull()) serializeJson(doc, json);
+    if (json.length() == 0 || json.length() > SETTINGS_LIMIT) return RESULT_BUSY;
+    settings_buffer_.assign(json.c_str(), json.length());
+    extra = settings_buffer_.size() << 8;
+    return RESULT_OK;
+}
+
+uint8_t BleManager::apply_settings_()
+{
+    if (!settings_writing_) return RESULT_BAD_ARGS;
+    if (settings_section_ >= SETTINGS_RESET) {
+        if (!settings_buffer_.empty()) return RESULT_BAD_ARGS;
+        if (settings_section_ == SETTINGS_RESET) {
+            const String ssid = config.get_str("wifi", "ssid");
+            const String password = config.get_str("wifi", "password");
+            if (!config.reset_to_defaults()) return RESULT_BUSY;
+            if (ssid != config.get_str("wifi", "ssid") || password != config.get_str("wifi", "password")) {
+                settings_restart_pending_ = true;
+                settings_restart_at_ = millis() + 750;
+            }
+            return RESULT_OK;
+        }
+        if (settings_section_ == SETTINGS_FORGET_PHONE) {
+            char owner[17];
+            if (!owner_id_(owner) || remove_phone_token_(owner) != BleForgetResult::OK) return RESULT_BUSY;
+            settings_forget_pending_ = true;
+            settings_forget_at_ = millis() + 350;
+            return RESULT_OK;
+        }
+        settings_restart_pending_ = true;
+        settings_restart_at_ = millis() + 500;
+        return RESULT_OK;
+    }
+
+    JsonDocument doc;
+    if (settings_section_ == SETTINGS_WIFI) {
+        constexpr size_t TAG_SIZE = 16;
+        if (settings_buffer_.size() <= TAG_SIZE || settings_buffer_.size() > 1024) return RESULT_BAD_ARGS;
+        const auto *bytes = reinterpret_cast<const uint8_t *>(settings_buffer_.data());
+        std::string clear(settings_buffer_.size() - TAG_SIZE, '\0');
+        mbedtls_gcm_context cipher;
+        mbedtls_gcm_init(&cipher);
+        const int setup = mbedtls_gcm_setkey(&cipher, MBEDTLS_CIPHER_ID_AES, token_, sizeof(token_) * 8);
+        const int result = setup == 0 ? mbedtls_gcm_auth_decrypt(
+            &cipher, clear.size(), settings_nonce_, sizeof(settings_nonce_), nullptr, 0,
+            bytes + clear.size(), TAG_SIZE, bytes, reinterpret_cast<uint8_t *>(&clear[0])) : setup;
+        mbedtls_gcm_free(&cipher);
+        if (result != 0 || deserializeJson(doc, clear.data(), clear.size())) return RESULT_BAD_ARGS;
+        JsonObjectConst wifi = doc.as<JsonObjectConst>();
+        if (wifi.isNull() ||
+            (!wifi["ssid"].isNull() && !wifi["ssid"].is<const char *>()) ||
+            (!wifi["password"].isNull() && !wifi["password"].is<const char *>())) return RESULT_BAD_ARGS;
+        const String ssid = wifi["ssid"].is<const char *>() ? wifi["ssid"].as<const char *>() :
+                            config.get_str("wifi", "ssid");
+        const String password = wifi["password"].is<const char *>() ? wifi["password"].as<const char *>() :
+                                config.get_str("wifi", "password");
+        if (!config.set_wifi_credentials(ssid, password)) return RESULT_BAD_ARGS;
+        settings_restart_pending_ = true;
+        settings_restart_at_ = millis() + 750;
+        return RESULT_OK;
+    }
+
+    if (deserializeJson(doc, settings_buffer_) || !doc.is<JsonObject>()) return RESULT_BAD_ARGS;
+    switch (settings_section_) {
+        case SETTINGS_CONFIG:
+            if (!doc["wifi"].isNull()) return RESULT_BAD_ARGS;
+            return config.from_json(settings_buffer_.c_str()) ? RESULT_OK : RESULT_BAD_ARGS;
+        case SETTINGS_CHECKS:
+            return alert_manager.checks_from_json(settings_buffer_.c_str()) ? RESULT_OK : RESULT_BAD_ARGS;
+        case SETTINGS_OBD:
+            for (JsonPairConst item : doc.as<JsonObjectConst>()) {
+                const char *key = item.key().c_str();
+                char *end = nullptr;
+                const unsigned long pid = strtoul(key, &end, 16);
+                if (strlen(key) != 2 || *end != '\0' || pid == 0 || pid > DIAGNOSTIC_MAX_PID ||
+                    (pid & 0x1F) == 0 || !obd_pid_catalog.supports(pid) || !item.value().is<bool>()) {
+                    return RESULT_BAD_ARGS;
+                }
+            }
+            for (JsonPairConst item : doc.as<JsonObjectConst>()) {
+                const auto pid = static_cast<uint8_t>(strtoul(item.key().c_str(), nullptr, 16));
+                diagnostic_selection.set_pid(pid, item.value().as<bool>());
+            }
+            diagnostic_mode_touch(millis());
+            return RESULT_OK;
+        default:
+            return RESULT_BAD_ARGS;
+    }
+}
+
+void BleManager::handle_settings_()
+{
+    const size_t size = settings_command_size_;
+    const uint8_t opcode = settings_command_[0];
+    const uint8_t *args = settings_command_ + 1;
+    uint32_t extra = 0;
+    uint8_t result = RESULT_BAD_ARGS;
+    if (opcode == OP_SETTINGS_OPEN) {
+        clear_settings_();
+        if (size == 3 && args[1] <= 1) result = open_settings_(args[0], args[1] == 1, extra);
+    } else if (opcode == OP_SETTINGS_CHUNK && size >= 3 && settings_section_ != 0) {
+        const size_t offset = args[0] | (args[1] << 8);
+        if (settings_writing_ && size > 3 && offset == settings_buffer_.size() &&
+            offset + size - 3 <= SETTINGS_LIMIT) {
+            settings_buffer_.append(reinterpret_cast<const char *>(args + 2), size - 3);
+            result = RESULT_OK;
+        } else if (!settings_writing_ && size == 3 && offset < settings_buffer_.size()) {
+            settings_output_size_ = std::min(sizeof(settings_output_), settings_buffer_.size() - offset);
+            memcpy(settings_output_, settings_buffer_.data() + offset, settings_output_size_);
+            result = RESULT_OK;
+        }
+    } else if (opcode == OP_SETTINGS_APPLY) {
+        if (size == 1) result = apply_settings_();
+        clear_settings_();
+    }
+    settings_command_size_ = 0;
+    send_status_(opcode, result, extra);
 }
 
 bool BleManager::verify_auth_(const uint8_t *tag)

@@ -1,6 +1,7 @@
 #include "ConfigManager.h"
 
 #include <math.h>
+#include <utility>
 
 #include <LittleFS.h>
 
@@ -341,18 +342,26 @@ bool ConfigManager::save_to_file()
 
 bool ConfigManager::reset_to_defaults()
 {
+    JsonDocument previous = data_;
     apply_defaults();
+    if (!save_to_file()) {
+        data_ = std::move(previous);
+        return false;
+    }
     Serial.println("[Config] Сброс к значениям по умолчанию");
-    return save_to_file();
+    return true;
 }
 
 bool ConfigManager::set_wifi_credentials(const String &ssid, const String &password)
 {
     if (!wifi_credentials_validate(ssid, password)) return false;
 
+    JsonDocument previous = data_;
     data_["wifi"]["ssid"] = ssid;
     data_["wifi"]["password"] = password;
-    return save_to_file();
+    if (save_to_file()) return true;
+    data_ = std::move(previous);
+    return false;
 }
 
 bool ConfigManager::reset_wifi_to_defaults()
@@ -417,6 +426,8 @@ bool ConfigManager::from_json(const String &json)
         return false;
     }
 
-    data_.set(candidate);
-    return save_to_file();
+    std::swap(data_, candidate);
+    if (save_to_file()) return true;
+    std::swap(data_, candidate);
+    return false;
 }

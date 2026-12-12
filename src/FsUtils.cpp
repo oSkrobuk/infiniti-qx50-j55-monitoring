@@ -36,13 +36,6 @@ bool fs_write_json_atomic(const char *path, const JsonDocument &doc)
         return true;
     }
 
-    // Запасной путь на случай, если реализация не заменяет существующий файл:
-    // удаляем цель и повторяем переименование
-    LittleFS.remove(path);
-    if (LittleFS.rename(tmp_path, path)) {
-        return true;
-    }
-
     Serial.printf("[FS] ОШИБКА: не удалось переименовать %s в %s\r\n", tmp_path, path);
     LittleFS.remove(tmp_path);
     return false;

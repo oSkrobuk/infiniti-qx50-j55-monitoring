@@ -8,12 +8,14 @@
 
 #include <NimBLEDevice.h>
 #include <Preferences.h>
+#include <esp_system.h>
 #include <LittleFS.h>
 #include <openssl/hmac.h>
 
 #include "AlertManager.h"
 #include "BleManager.h"
 #include "BuzzerStub.h"
+#include "ConfigManager.h"
 
 static std::map<std::string, std::vector<uint8_t>> s_fixtures;
 
@@ -66,6 +68,7 @@ static void reset()
     mock_nvs_write_failed = false;
     mock_notifications.clear();
     mock_mtu = 185;
+    mock_restart_count = 0;
     mock_set_millis(1000);
     mock_fs_reset();
     alert_manager = AlertManager();
@@ -146,7 +149,8 @@ void test_qx50m_discovery_and_auth_contract()
     TEST_ASSERT_EQUAL_HEX8(0xFF, advertising.response.manufacturer[0]);
     TEST_ASSERT_EQUAL_HEX8(0xFF, advertising.response.manufacturer[1]);
     TEST_ASSERT_EQUAL_UINT8(PROTOCOL_STATUS_VERSION, advertising.response.manufacturer[2]);
-    TEST_ASSERT_EQUAL_UINT(11, NimBLEDevice::server.service.characteristics.size());
+    TEST_ASSERT_EQUAL_UINT(12, NimBLEDevice::server.service.characteristics.size());
+    TEST_ASSERT_EQUAL_UINT(NIMBLE_PROPERTY::READ, characteristic(KANVEX_UUID_ENTITY_SETTINGS_DATA).properties);
     const auto rules = characteristic(KANVEX_UUID_ENTITY_METRIC_COLOR_RULES).read();
     TEST_ASSERT_EQUAL_UINT(77, rules.size());
     TEST_ASSERT_EQUAL_UINT8(1, rules[0]);
@@ -483,6 +487,141 @@ void test_forgotten_phone_does_not_return_after_controller_reboot()
         static_cast<int>(rebooted.forget_phone(status.owner_id)));
 }
 
+static void settings_command(BleManager &manager, uint8_t opcode,
+                             const std::vector<uint8_t> &body, uint8_t expected = RESULT_OK)
+{
+    command(opcode, body);
+    manager.handle();
+    result(opcode, expected);
+}
+
+static void upload_settings(BleManager &manager, const std::string &body)
+{
+    for (size_t offset = 0; offset < body.size(); offset += 17) {
+        auto chunk = number(offset, 2);
+        chunk.insert(chunk.end(), body.begin() + offset,
+                     body.begin() + std::min(body.size(), offset + 17));
+        settings_command(manager, OP_SETTINGS_CHUNK, chunk);
+    }
+}
+
+void test_settings_access_chunks_and_retry()
+{
+    reset();
+    TEST_ASSERT_TRUE(config.reset_to_defaults());
+    BleManager manager;
+    TEST_ASSERT_TRUE(manager.begin());
+    manager.on_connect();
+    command(OP_SETTINGS_OPEN, {1, 0});
+    result(OP_SETTINGS_OPEN, RESULT_AUTH_REQUIRED);
+    auto &data = characteristic(KANVEX_UUID_ENTITY_SETTINGS_DATA);
+    TEST_ASSERT_TRUE(data.read().empty());
+
+    claim(manager);
+    settings_command(manager, OP_SETTINGS_OPEN, {1, 0});
+    const auto length = u32(characteristic(KANVEX_UUID_ENTITY_STATUS).value, 4) >> 8;
+    TEST_ASSERT_GREATER_THAN(20, length);
+    std::string snapshot;
+    for (uint32_t offset = 0; offset < length; offset += 20) {
+        settings_command(manager, OP_SETTINGS_CHUNK, number(offset, 2));
+        const auto bytes = data.read();
+        TEST_ASSERT_EQUAL_UINT(std::min(20u, length - offset), bytes.size());
+        snapshot.append(bytes.begin(), bytes.end());
+    }
+    TEST_ASSERT_EQUAL_UINT(std::string::npos, snapshot.find("password"));
+    JsonDocument document;
+    TEST_ASSERT_FALSE(deserializeJson(document, snapshot));
+    TEST_ASSERT_EQUAL_FLOAT(100, document["system"]["brightness_percent"].as<float>());
+
+    const std::string patch = R"({"system":{"brightness_percent":50}})";
+    settings_command(manager, OP_SETTINGS_OPEN, {1, 1});
+    settings_command(manager, OP_SETTINGS_CHUNK, {1, 0, 'x'}, RESULT_BAD_ARGS);
+    upload_settings(manager, patch);
+    mock_fs_write_limit = 0;
+    settings_command(manager, OP_SETTINGS_APPLY, {}, RESULT_BAD_ARGS);
+    TEST_ASSERT_EQUAL_FLOAT(100, config.get("system", "brightness_percent"));
+    mock_fs_write_limit = SIZE_MAX;
+    settings_command(manager, OP_SETTINGS_OPEN, {1, 1});
+    upload_settings(manager, patch);
+    manager.on_disconnect();
+    manager.on_connect();
+    const auto challenge = characteristic(KANVEX_UUID_ENTITY_AUTH_CHALLENGE).read();
+    command(OP_AUTH, proof(challenge));
+    result(OP_AUTH, RESULT_OK);
+    settings_command(manager, OP_SETTINGS_APPLY, {}, RESULT_BAD_ARGS);
+    TEST_ASSERT_EQUAL_FLOAT(100, config.get("system", "brightness_percent"));
+    settings_command(manager, OP_SETTINGS_OPEN, {1, 1});
+    upload_settings(manager, patch);
+    settings_command(manager, OP_SETTINGS_APPLY, {});
+    TEST_ASSERT_EQUAL_FLOAT(50, config.get("system", "brightness_percent"));
+    TEST_ASSERT_TRUE(config.load_from_file());
+    TEST_ASSERT_EQUAL_FLOAT(50, config.get("system", "brightness_percent"));
+}
+
+void test_wifi_settings_require_authenticated_encryption()
+{
+    reset();
+    TEST_ASSERT_TRUE(config.reset_to_defaults());
+    BleManager manager;
+    TEST_ASSERT_TRUE(manager.begin());
+    claim(manager);
+    const std::string clear = R"({"ssid":"Test monitor","password":"TestPass123"})";
+    settings_command(manager, OP_SETTINGS_OPEN, {4, 1});
+    upload_settings(manager, clear);
+    settings_command(manager, OP_SETTINGS_APPLY, {}, RESULT_BAD_ARGS);
+    mock_advance_millis(1000);
+    manager.handle();
+    TEST_ASSERT_EQUAL_UINT(0, mock_restart_count);
+
+    settings_command(manager, OP_SETTINGS_OPEN, {4, 1});
+    const auto nonce = characteristic(KANVEX_UUID_ENTITY_SETTINGS_DATA).read();
+    TEST_ASSERT_EQUAL_UINT(12, nonce.size());
+    const auto key = token();
+    auto *cipher = EVP_CIPHER_CTX_new();
+    TEST_ASSERT_NOT_NULL(cipher);
+    TEST_ASSERT_EQUAL_INT(1, EVP_EncryptInit_ex(cipher, EVP_aes_128_gcm(), nullptr, key.data(), nonce.data()));
+    std::string encrypted(clear.size() + 16, '\0');
+    auto *output = reinterpret_cast<uint8_t *>(&encrypted[0]);
+    int written = 0;
+    TEST_ASSERT_EQUAL_INT(1, EVP_EncryptUpdate(cipher, output, &written,
+        reinterpret_cast<const uint8_t *>(clear.data()), clear.size()));
+    int final = 0;
+    TEST_ASSERT_EQUAL_INT(1, EVP_EncryptFinal_ex(cipher, output + written, &final));
+    TEST_ASSERT_EQUAL_INT(1, EVP_CIPHER_CTX_ctrl(cipher, EVP_CTRL_GCM_GET_TAG, 16, output + written + final));
+    EVP_CIPHER_CTX_free(cipher);
+    upload_settings(manager, encrypted);
+    settings_command(manager, OP_SETTINGS_APPLY, {});
+    TEST_ASSERT_EQUAL_STRING("Test monitor", config.get_str("wifi", "ssid").c_str());
+    TEST_ASSERT_EQUAL_STRING("TestPass123", config.get_str("wifi", "password").c_str());
+    TEST_ASSERT_EQUAL_UINT(0, mock_restart_count);
+    mock_advance_millis(750);
+    manager.handle();
+    TEST_ASSERT_EQUAL_UINT(1, mock_restart_count);
+    manager.handle();
+    TEST_ASSERT_EQUAL_UINT(1, mock_restart_count);
+}
+
+void test_settings_forget_ack_precedes_disconnect()
+{
+    reset();
+    BleManager manager;
+    TEST_ASSERT_TRUE(manager.begin());
+    claim(manager);
+
+    settings_command(manager, OP_SETTINGS_OPEN, {7, 1});
+    settings_command(manager, OP_SETTINGS_APPLY, {});
+    TEST_ASSERT_TRUE(manager.connected());
+    TEST_ASSERT_EQUAL_UINT(0, mock_nvs.count("token"));
+
+    mock_advance_millis(500);
+    manager.handle();
+    TEST_ASSERT_FALSE(manager.connected());
+    TEST_ASSERT_FALSE(manager.pairing_status().paired);
+    const auto &last = mock_notifications.back().bytes;
+    TEST_ASSERT_EQUAL_UINT8(BLE_STATUS_KIND_EVENT, last[0]);
+    TEST_ASSERT_EQUAL_UINT8(EVENT_TOKENS_CLEARED, last[1]);
+}
+
 int main(int, char **)
 {
     UNITY_BEGIN();
@@ -496,5 +635,8 @@ int main(int, char **)
     RUN_TEST(test_forget_phone_revokes_old_token_and_keeps_telemetry);
     RUN_TEST(test_forget_phone_reports_storage_failure_without_revoking_owner);
     RUN_TEST(test_forgotten_phone_does_not_return_after_controller_reboot);
+    RUN_TEST(test_settings_access_chunks_and_retry);
+    RUN_TEST(test_wifi_settings_require_authenticated_encryption);
+    RUN_TEST(test_settings_forget_ack_precedes_disconnect);
     return UNITY_END();
 }

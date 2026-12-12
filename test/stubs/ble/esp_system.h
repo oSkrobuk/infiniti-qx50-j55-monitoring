@@ -3,7 +3,10 @@
 #include <cstddef>
 #include <cstdint>
 
+inline unsigned int mock_restart_count = 0;
+
 struct MockEsp {
+    void restart() const { ++mock_restart_count; }
     uint64_t getEfuseMac() const { return 0x123456789ABCu; }
 };
 inline MockEsp ESP;

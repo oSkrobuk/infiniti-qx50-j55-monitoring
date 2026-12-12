@@ -2,6 +2,8 @@
 
 #include <stdint.h>
 
+#include <string>
+
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
@@ -39,6 +41,7 @@ public:
     void on_disconnect();
     void on_device_info_read();
     void on_challenge_read();
+    void on_settings_read();
     void on_control_write(const uint8_t *data, size_t length);
 
     const char *device_name() const { return device_name_; }
@@ -47,6 +50,12 @@ public:
     BleForgetResult forget_phone(const char *expected_owner_id);
 
 private:
+    void handle_settings_();
+    uint8_t open_settings_(uint8_t section, bool writing, uint32_t &extra);
+    uint8_t apply_settings_();
+    void clear_settings_();
+    BleForgetResult remove_phone_token_(const char *expected_owner_id);
+    void finish_forget_phone_();
     void send_status_(uint8_t opcode, uint8_t result, uint32_t extra = 0);
     void send_event_(uint8_t event, uint32_t detail);
     void send_live_();
@@ -83,6 +92,19 @@ private:
     NimBLECharacteristic *alerts_characteristic_ = nullptr;
     NimBLECharacteristic *summary_characteristic_ = nullptr;
     NimBLECharacteristic *challenge_characteristic_ = nullptr;
+    NimBLECharacteristic *settings_characteristic_ = nullptr;
+    std::string settings_buffer_;
+    uint8_t settings_command_[PROTOCOL_CONTROL_MAX_LEN] = {};
+    size_t settings_command_size_ = 0;
+    uint8_t settings_output_[20] = {};
+    size_t settings_output_size_ = 0;
+    uint8_t settings_nonce_[12] = {};
+    uint8_t settings_section_ = 0;
+    bool settings_writing_ = false;
+    bool settings_forget_pending_ = false;
+    uint32_t settings_forget_at_ = 0;
+    bool settings_restart_pending_ = false;
+    uint32_t settings_restart_at_ = 0;
     TelemetryRing history_;
     char device_name_[17] = {};
     uint32_t boot_counter_ = 0;

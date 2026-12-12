@@ -451,6 +451,11 @@ bool AlertManager::checks_from_json(const String &json)
         return false;
     }
 
+    CheckConfig previous[CHECK_COUNT];
+    memcpy(previous, checks_, sizeof(previous));
+    const uint32_t previous_confirm = confirm_ms_;
+    const uint32_t previous_retrigger = retrigger_ms_;
+
     if (doc[CHECKS_TIMING_KEY].is<JsonObject>()) {
         JsonObjectConst timing = doc[CHECKS_TIMING_KEY].as<JsonObjectConst>();
         confirm_ms_   = read_timing_ms(timing["confirm_ms"], confirm_ms_,
@@ -470,7 +475,11 @@ bool AlertManager::checks_from_json(const String &json)
         }
     }
 
-    return save_checks_();
+    if (save_checks_()) return true;
+    memcpy(checks_, previous, sizeof(previous));
+    confirm_ms_ = previous_confirm;
+    retrigger_ms_ = previous_retrigger;
+    return false;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

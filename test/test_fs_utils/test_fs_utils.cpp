@@ -83,23 +83,21 @@ static void test_truncated_write_keeps_previous_file(void)
     TEST_ASSERT_EQUAL_UINT32(0, mock_fs_files.count(TEST_TMP_PATH));
 }
 
-static void test_fallback_when_rename_cannot_replace(void)
+static void test_rename_without_replace_preserves_target(void)
 {
     mock_fs_files[TEST_PATH] = "{\"старое\":true}";
 
-    // Реализация не умеет переименовывать поверх существующего файла —
-    // для этого в FsUtils есть запасной путь «удалить цель и повторить»
     mock_fs_rename_fails_if_exists = true;
 
     JsonDocument doc;
     fill_doc(doc);
 
-    TEST_ASSERT_TRUE(fs_write_json_atomic(TEST_PATH, doc));
-    TEST_ASSERT_EQUAL_STRING("{\"alpha\":1,\"beta\":\"два\"}", mock_fs_files[TEST_PATH].c_str());
+    TEST_ASSERT_FALSE(fs_write_json_atomic(TEST_PATH, doc));
+    TEST_ASSERT_EQUAL_STRING("{\"старое\":true}", mock_fs_files[TEST_PATH].c_str());
     TEST_ASSERT_EQUAL_UINT32(0, mock_fs_files.count(TEST_TMP_PATH));
 }
 
-static void test_failed_rename_reports_error_and_drops_target(void)
+static void test_failed_rename_reports_error_and_preserves_target(void)
 {
     mock_fs_files[TEST_PATH] = "{\"старое\":true}";
 
@@ -111,10 +109,7 @@ static void test_failed_rename_reports_error_and_drops_target(void)
     TEST_ASSERT_FALSE(fs_write_json_atomic(TEST_PATH, doc));
     TEST_ASSERT_EQUAL_UINT32(0, mock_fs_files.count(TEST_TMP_PATH));
 
-    // Запасной путь удаляет цель ПЕРЕД повторным переименованием, поэтому при
-    // отказе обоих rename прежний файл теряется — данные не обрезаны, но их нет.
-    // Тест фиксирует это как есть: сценарий требует rename, ломающийся дважды
-    TEST_ASSERT_EQUAL_UINT32(0, mock_fs_files.count(TEST_PATH));
+    TEST_ASSERT_EQUAL_STRING("{\"старое\":true}", mock_fs_files[TEST_PATH].c_str());
 }
 
 static void test_empty_document_is_written(void)
@@ -135,8 +130,8 @@ int main(int, char **)
     RUN_TEST(test_overwrites_existing_file);
 
     RUN_TEST(test_truncated_write_keeps_previous_file);
-    RUN_TEST(test_fallback_when_rename_cannot_replace);
-    RUN_TEST(test_failed_rename_reports_error_and_drops_target);
+    RUN_TEST(test_rename_without_replace_preserves_target);
+    RUN_TEST(test_failed_rename_reports_error_and_preserves_target);
     RUN_TEST(test_empty_document_is_written);
 
     return UNITY_END();
