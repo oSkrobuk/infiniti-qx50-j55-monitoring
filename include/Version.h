@@ -13,4 +13,4 @@
 // CI сверяет это значение с именем тега: .github/workflows/build.yml грепает
 // строку `#define FW_VERSION` именно из этого файла, поэтому переименование
 // макроса или переезд в другой файл требует правки workflow
-#define FW_VERSION "2026.3.4"
+#define FW_VERSION "2026.4.0"
