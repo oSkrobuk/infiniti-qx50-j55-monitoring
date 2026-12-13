@@ -154,6 +154,13 @@ bool ota_envs_compatible(const char *running_env, const char *image_env)
     return running_family != 0 && running_family == image_family;
 }
 
+const char *ota_ble_production_env(const char *running_env)
+{
+    if (strcmp(running_env, "esp32-mock") == 0) return "esp32";
+    if (strcmp(running_env, "esp32s3-wt32-mock") == 0) return "esp32s3-wt32";
+    return nullptr;
+}
+
 bool ota_slot_is_bootable(bool valid, bool known, const char *running_env, const char *image_env)
 {
     return valid && known && ota_envs_compatible(running_env, image_env);

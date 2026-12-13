@@ -626,11 +626,11 @@ void test_settings_forget_ack_precedes_disconnect()
     TEST_ASSERT_EQUAL_UINT8(EVENT_TOKENS_CLEARED, last[1]);
 }
 
-static std::vector<uint8_t> begin_firmware(BleManager &manager, bool correct_hash)
+static std::vector<uint8_t> begin_firmware(BleManager &manager, bool correct_hash, const char *env = BUILD_ENV)
 {
     std::vector<uint8_t> image(48, 0);
     image[0] = 0xe9;
-    const std::string tag = "QX50-FW-TAG:2026.5.0|" BUILD_ENV "|test|";
+    const std::string tag = std::string("QX50-FW-TAG:2026.5.0|") + env + "|test|";
     image.insert(image.end(), tag.begin(), tag.end());
     auto begin = number(image.size(), 4);
     begin.insert(begin.begin(), 1);
@@ -645,15 +645,60 @@ static std::vector<uint8_t> begin_firmware(BleManager &manager, bool correct_has
     return image;
 }
 
-static void flush_firmware(BleManager &manager, const std::vector<uint8_t> &image)
+static void flush_firmware(BleManager &manager, const std::vector<uint8_t> &image, uint8_t expected = RESULT_OK)
 {
     auto packet = number(0, 4);
     packet.insert(packet.end(), image.begin(), image.end());
     characteristic(KANVEX_UUID_ENTITY_FIRMWARE_DATA).write(packet);
     auto flush = number(image.size(), 4);
     flush.insert(flush.begin(), 2);
-    settings_command(manager, OP_FIRMWARE_OTA, flush);
-    TEST_ASSERT_EQUAL_UINT32(image.size(), u32(characteristic(KANVEX_UUID_ENTITY_STATUS).value, 4) >> 8);
+    settings_command(manager, OP_FIRMWARE_OTA, flush, expected);
+    if (expected == RESULT_OK) {
+        TEST_ASSERT_EQUAL_UINT32(image.size(), u32(characteristic(KANVEX_UUID_ENTITY_STATUS).value, 4) >> 8);
+    }
+}
+
+void test_firmware_switch_only_accepts_production_of_the_same_board()
+{
+    reset();
+    BleManager manager;
+    TEST_ASSERT_TRUE(manager.begin());
+    claim(manager);
+
+    settings_command(manager, OP_SETTINGS_OPEN, {8, 0});
+    const auto length = u32(characteristic(KANVEX_UUID_ENTITY_STATUS).value, 4) >> 8;
+    std::string json;
+    for (uint32_t offset = 0; offset < length; offset += 20) {
+        settings_command(manager, OP_SETTINGS_CHUNK, number(offset, 2));
+        const auto bytes = characteristic(KANVEX_UUID_ENTITY_SETTINGS_DATA).read();
+        json.append(bytes.begin(), bytes.end());
+    }
+    JsonDocument document;
+    TEST_ASSERT_FALSE(deserializeJson(document, json));
+
+#if defined(DISPLAY_WT32_S3)
+    const char *other_board = "esp32";
+    const char *production = "esp32s3-wt32";
+    const char *mock = "esp32s3-wt32-mock";
+#else
+    const char *other_board = "esp32s3-wt32";
+    const char *production = "esp32";
+    const char *mock = "esp32-mock";
+#endif
+    flush_firmware(manager, begin_firmware(manager, true, other_board), RESULT_BAD_ARGS);
+    TEST_ASSERT_FALSE(Update.installed);
+    TEST_ASSERT_FALSE(manager.firmware_update_busy());
+
+    if (strcmp(BUILD_ENV, mock) == 0) {
+        TEST_ASSERT_TRUE(document["bleOtaMockToProduction"].as<bool>());
+        flush_firmware(manager, begin_firmware(manager, true, production));
+        settings_command(manager, OP_FIRMWARE_OTA, {3});
+        TEST_ASSERT_TRUE(Update.installed);
+    } else {
+        TEST_ASSERT_TRUE(document["bleOtaMockToProduction"].isNull());
+        flush_firmware(manager, begin_firmware(manager, true, mock), RESULT_BAD_ARGS);
+        TEST_ASSERT_FALSE(Update.installed);
+    }
 }
 
 void test_firmware_restarts_only_after_verified_image()
@@ -742,6 +787,7 @@ int main(int, char **)
     RUN_TEST(test_settings_access_chunks_and_retry);
     RUN_TEST(test_wifi_settings_require_authenticated_encryption);
     RUN_TEST(test_settings_forget_ack_precedes_disconnect);
+    RUN_TEST(test_firmware_switch_only_accepts_production_of_the_same_board);
     RUN_TEST(test_firmware_restarts_only_after_verified_image);
     RUN_TEST(test_firmware_disconnect_discards_incomplete_image);
     RUN_TEST(test_clear_alerts_does_not_replay_removed_frames);

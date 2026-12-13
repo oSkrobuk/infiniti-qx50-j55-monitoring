@@ -72,6 +72,9 @@ bool ota_tag_parse(const char *tag, size_t len, OtaTag &out);
 // real и mock одной платы совместимы, ESP32 DEVKIT1 и WT32-SC01 Plus — нет
 bool ota_envs_compatible(const char *running_env, const char *image_env);
 
+// Рабочее окружение той же платы для перехода с mock по Bluetooth
+const char *ota_ble_production_env(const char *running_env);
+
 // Проверить, можно ли разрешить ручное переключение на образ из OTA-слота
 bool ota_slot_is_bootable(bool valid, bool known, const char *running_env, const char *image_env);
 

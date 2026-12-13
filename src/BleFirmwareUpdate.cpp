@@ -83,9 +83,14 @@ uint8_t BleFirmwareUpdate::flush_(const uint8_t *args, size_t length, uint32_t &
         return RESULT_BAD_ARGS;
     }
     tag_.feed(batch_, staged_);
-    if (tag_.found() && (tag_.tag().env != BUILD_ENV || tag_.tag().version != version_.c_str())) {
-        close_(true);
-        return RESULT_BAD_ARGS;
+    if (tag_.found()) {
+        const char *production_env = ota_ble_production_env(BUILD_ENV);
+        const OtaTag &tag = tag_.tag();
+        const bool compatible = tag.env == BUILD_ENV || (production_env != nullptr && tag.env == production_env);
+        if (!compatible || tag.version != version_.c_str()) {
+            close_(true);
+            return RESULT_BAD_ARGS;
+        }
     }
     if (mbedtls_sha256_update_ret(&sha_, batch_, staged_) != 0 || Update.write(batch_, staged_) != staged_) {
         close_(true);

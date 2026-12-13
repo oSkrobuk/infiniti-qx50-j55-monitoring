@@ -19,6 +19,7 @@
 #include "DiagnosticMode.h"
 #include "DiagnosticSelection.h"
 #include "ObdPidCatalog.h"
+#include "OtaImage.h"
 #include "Version.h"
 
 namespace {
@@ -884,6 +885,9 @@ uint8_t BleManager::open_settings_(uint8_t section, bool writing, uint32_t &extr
             doc["ssid"] = config.get_str("wifi", "ssid");
             doc["env"] = BUILD_ENV;
             doc["bleOta"] = true;
+            if (ota_ble_production_env(BUILD_ENV) != nullptr) {
+                doc["bleOtaMockToProduction"] = true;
+            }
             break;
     }
     if (!doc.isNull()) serializeJson(doc, json);
