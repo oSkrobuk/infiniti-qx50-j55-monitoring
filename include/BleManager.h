@@ -8,6 +8,7 @@
 #include <freertos/semphr.h>
 
 #include "BleProtocol.h"
+#include "BleFirmwareUpdate.h"
 #include "TelemetryRing.h"
 
 class NimBLECharacteristic;
@@ -43,6 +44,9 @@ public:
     void on_challenge_read();
     void on_settings_read();
     void on_control_write(const uint8_t *data, size_t length);
+    void on_firmware_write(const uint8_t *data, size_t length);
+    bool firmware_update_busy();
+    bool clear_alerts();
 
     const char *device_name() const { return device_name_; }
     bool connected() const { return connected_; }
@@ -54,6 +58,8 @@ private:
     uint8_t open_settings_(uint8_t section, bool writing, uint32_t &extra);
     uint8_t apply_settings_();
     void clear_settings_();
+    bool clear_alerts_();
+    uint32_t oldest_alert_index_() const;
     BleForgetResult remove_phone_token_(const char *expected_owner_id);
     void finish_forget_phone_();
     void send_status_(uint8_t opcode, uint8_t result, uint32_t extra = 0);
@@ -96,6 +102,7 @@ private:
     std::string settings_buffer_;
     uint8_t settings_command_[PROTOCOL_CONTROL_MAX_LEN] = {};
     size_t settings_command_size_ = 0;
+    BleFirmwareUpdate firmware_update_;
     uint8_t settings_output_[20] = {};
     size_t settings_output_size_ = 0;
     uint8_t settings_nonce_[12] = {};
@@ -159,6 +166,7 @@ private:
     static constexpr uint8_t ALERT_RING_SIZE = 32;
     StoredAlert alert_ring_[ALERT_RING_SIZE] = {};
     uint32_t alert_next_index_ = 0;
+    uint32_t alert_clear_index_ = 0;
 
     struct StoredSummary {
         BleSummaryFrame frame;

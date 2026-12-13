@@ -3469,6 +3469,10 @@ void WebManager::begin()
 
     // Перезагрузка (вызывается из JS после сохранения WiFi)
     server_.on("/restart", HTTP_POST, [this]() {
+        if (ble_manager.firmware_update_busy()) {
+            server_.send(409, "application/json", "{\"error\":\"Уже идет обновление прошивки\"}");
+            return;
+        }
         server_.send(200, "application/json", "{\"ok\":true}");
         Serial.println("[Web] Перезагрузка по запросу из веб-интерфейса");
         delay(300);
@@ -3989,7 +3993,7 @@ void WebManager::handle_get_alerts()
 
 void WebManager::handle_clear_alerts()
 {
-    if (alert_manager.clear_log()) {
+    if (ble_manager.clear_alerts()) {
         server_.send(200, "application/json", "{\"ok\":true}");
     } else {
         server_.send(500, "application/json", "{\"error\":\"clear failed\"}");
@@ -4055,14 +4059,21 @@ void WebManager::handle_update_upload()
         ota_upload_tag_.reset();
         ota_upload_error_ = "";
         ota_upload_ok_    = false;
+        ota_upload_started_ = false;
+        if (ble_manager.firmware_update_busy() || Update.isRunning()) {
+            ota_upload_error_ = "Уже идет обновление прошивки";
+            break;
+        }
         Serial.printf("[OTA] Начало: %s\r\n", upload.filename.c_str());
         // UPDATE_SIZE_UNKNOWN — Update сам определит конец по закрытию соединения
-        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+        ota_upload_started_ = Update.begin(UPDATE_SIZE_UNKNOWN);
+        if (!ota_upload_started_) {
             Serial.printf("[OTA] begin() ошибка: %s\r\n", Update.errorString());
         }
         break;
 
     case UPLOAD_FILE_WRITE:
+        if (!ota_upload_started_) break;
         ota_upload_tag_.feed(upload.buf, upload.currentSize);
         if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
             Serial.printf("[OTA] write() ошибка: %s\r\n", Update.errorString());
@@ -4070,6 +4081,8 @@ void WebManager::handle_update_upload()
         break;
 
     case UPLOAD_FILE_END:
+        if (!ota_upload_started_) break;
+        ota_upload_started_ = false;
         if (!Update.isRunning()) break;
 
         if (!ota_upload_tag_.found()) {
@@ -4096,7 +4109,8 @@ void WebManager::handle_update_upload()
         break;
 
     case UPLOAD_FILE_ABORTED:
-        if (Update.isRunning()) Update.abort();
+        if (ota_upload_started_ && Update.isRunning()) Update.abort();
+        ota_upload_started_ = false;
         ota_upload_error_ = "Загрузка прервана";
         Serial.println("[OTA] Загрузка прервана");
         break;
@@ -4154,6 +4168,11 @@ void WebManager::handle_get_slots()
 void WebManager::handle_post_boot_slot()
 {
     String err;
+
+    if (ble_manager.firmware_update_busy()) {
+        server_.send(409, "application/json", "{\"error\":\"Уже идет обновление прошивки\"}");
+        return;
+    }
 
     if (!ota_slots_set_boot(server_.arg("slot").c_str(), err)) {
         server_.send(400, "application/json", "{\"error\":\"" + err + "\"}");

@@ -8,6 +8,7 @@
 
 #include <NimBLEDevice.h>
 #include <Preferences.h>
+#include <Update.h>
 #include <esp_system.h>
 #include <LittleFS.h>
 #include <openssl/hmac.h>
@@ -16,6 +17,7 @@
 #include "BleManager.h"
 #include "BuzzerStub.h"
 #include "ConfigManager.h"
+#include "BuildInfo.h"
 
 static std::map<std::string, std::vector<uint8_t>> s_fixtures;
 
@@ -69,6 +71,7 @@ static void reset()
     mock_notifications.clear();
     mock_mtu = 185;
     mock_restart_count = 0;
+    Update = MockUpdate();
     mock_set_millis(1000);
     mock_fs_reset();
     alert_manager = AlertManager();
@@ -149,8 +152,9 @@ void test_qx50m_discovery_and_auth_contract()
     TEST_ASSERT_EQUAL_HEX8(0xFF, advertising.response.manufacturer[0]);
     TEST_ASSERT_EQUAL_HEX8(0xFF, advertising.response.manufacturer[1]);
     TEST_ASSERT_EQUAL_UINT8(PROTOCOL_STATUS_VERSION, advertising.response.manufacturer[2]);
-    TEST_ASSERT_EQUAL_UINT(12, NimBLEDevice::server.service.characteristics.size());
+    TEST_ASSERT_EQUAL_UINT(13, NimBLEDevice::server.service.characteristics.size());
     TEST_ASSERT_EQUAL_UINT(NIMBLE_PROPERTY::READ, characteristic(KANVEX_UUID_ENTITY_SETTINGS_DATA).properties);
+    TEST_ASSERT_EQUAL_UINT(NIMBLE_PROPERTY::WRITE, characteristic(KANVEX_UUID_ENTITY_FIRMWARE_DATA).properties);
     const auto rules = characteristic(KANVEX_UUID_ENTITY_METRIC_COLOR_RULES).read();
     TEST_ASSERT_EQUAL_UINT(77, rules.size());
     TEST_ASSERT_EQUAL_UINT8(1, rules[0]);
@@ -622,6 +626,106 @@ void test_settings_forget_ack_precedes_disconnect()
     TEST_ASSERT_EQUAL_UINT8(EVENT_TOKENS_CLEARED, last[1]);
 }
 
+static std::vector<uint8_t> begin_firmware(BleManager &manager, bool correct_hash)
+{
+    std::vector<uint8_t> image(48, 0);
+    image[0] = 0xe9;
+    const std::string tag = "QX50-FW-TAG:2026.5.0|" BUILD_ENV "|test|";
+    image.insert(image.end(), tag.begin(), tag.end());
+    auto begin = number(image.size(), 4);
+    begin.insert(begin.begin(), 1);
+    begin.insert(begin.end(), {'2', '0', '2', '6', '.', '5', '.', '0'});
+    settings_command(manager, OP_FIRMWARE_OTA, begin);
+    auto digest = number(UINT32_MAX, 4);
+    digest.resize(36);
+    TEST_ASSERT_EQUAL_INT(1, EVP_Digest(image.data(), image.size(), digest.data() + 4, nullptr,
+                                       EVP_sha256(), nullptr));
+    if (!correct_hash) digest.back() ^= 1;
+    characteristic(KANVEX_UUID_ENTITY_FIRMWARE_DATA).write(digest);
+    return image;
+}
+
+static void flush_firmware(BleManager &manager, const std::vector<uint8_t> &image)
+{
+    auto packet = number(0, 4);
+    packet.insert(packet.end(), image.begin(), image.end());
+    characteristic(KANVEX_UUID_ENTITY_FIRMWARE_DATA).write(packet);
+    auto flush = number(image.size(), 4);
+    flush.insert(flush.begin(), 2);
+    settings_command(manager, OP_FIRMWARE_OTA, flush);
+    TEST_ASSERT_EQUAL_UINT32(image.size(), u32(characteristic(KANVEX_UUID_ENTITY_STATUS).value, 4) >> 8);
+}
+
+void test_firmware_restarts_only_after_verified_image()
+{
+    reset();
+    BleManager manager;
+    TEST_ASSERT_TRUE(manager.begin());
+    manager.on_connect();
+    command(OP_FIRMWARE_OTA, {1});
+    result(OP_FIRMWARE_OTA, RESULT_AUTH_REQUIRED);
+    claim(manager);
+
+    flush_firmware(manager, begin_firmware(manager, false));
+    settings_command(manager, OP_FIRMWARE_OTA, {3}, RESULT_BAD_ARGS);
+    TEST_ASSERT_FALSE(Update.installed);
+    TEST_ASSERT_FALSE(manager.firmware_update_busy());
+    TEST_ASSERT_EQUAL_UINT(0, mock_restart_count);
+
+    const auto image = begin_firmware(manager, true);
+    flush_firmware(manager, image);
+    settings_command(manager, OP_FIRMWARE_OTA, {3});
+    TEST_ASSERT_TRUE(Update.installed);
+    TEST_ASSERT_TRUE(Update.written == image);
+    TEST_ASSERT_EQUAL_UINT(0, mock_restart_count);
+    manager.on_disconnect();
+    mock_advance_millis(750);
+    manager.handle();
+    TEST_ASSERT_EQUAL_UINT(1, mock_restart_count);
+    TEST_ASSERT_EQUAL_UINT(1, mock_nvs.count("token"));
+}
+
+void test_firmware_disconnect_discards_incomplete_image()
+{
+    reset();
+    BleManager manager;
+    TEST_ASSERT_TRUE(manager.begin());
+    claim(manager);
+    begin_firmware(manager, true);
+    manager.on_disconnect();
+    manager.handle();
+    TEST_ASSERT_FALSE(Update.isRunning());
+    TEST_ASSERT_FALSE(Update.installed);
+    TEST_ASSERT_EQUAL_UINT(0, mock_restart_count);
+}
+
+void test_clear_alerts_does_not_replay_removed_frames()
+{
+    reset();
+    BleManager manager;
+    TEST_ASSERT_TRUE(manager.begin());
+    claim(manager);
+    CanMetrics hot = {};
+    hot.engine_coolant = 120;
+    hot.engine_coolant_ts = 1000;
+    alert_manager.update(hot);
+    mock_advance_millis(1000);
+    alert_manager.update(hot);
+    sample(manager, 2000, 0);
+    manager.handle();
+    TEST_ASSERT_EQUAL_UINT8(1, alert_manager.log_count());
+    TEST_ASSERT_EQUAL_UINT(20, characteristic(KANVEX_UUID_ENTITY_ALERTS).value.size());
+
+    settings_command(manager, OP_CLEAR_ALERTS, {});
+    TEST_ASSERT_EQUAL_UINT(1, u32(characteristic(KANVEX_UUID_ENTITY_STATUS).value, 4) >> 8);
+    TEST_ASSERT_EQUAL_UINT8(0, alert_manager.log_count());
+    command(OP_FETCH_ALERTS, number(0, 4));
+    result(OP_FETCH_ALERTS, RESULT_OK);
+    mock_notifications.clear();
+    manager.handle();
+    TEST_ASSERT_TRUE(mock_notifications.empty());
+}
+
 int main(int, char **)
 {
     UNITY_BEGIN();
@@ -638,5 +742,8 @@ int main(int, char **)
     RUN_TEST(test_settings_access_chunks_and_retry);
     RUN_TEST(test_wifi_settings_require_authenticated_encryption);
     RUN_TEST(test_settings_forget_ack_precedes_disconnect);
+    RUN_TEST(test_firmware_restarts_only_after_verified_image);
+    RUN_TEST(test_firmware_disconnect_discards_incomplete_image);
+    RUN_TEST(test_clear_alerts_does_not_replay_removed_frames);
     return UNITY_END();
 }

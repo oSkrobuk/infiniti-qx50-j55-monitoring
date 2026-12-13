@@ -68,6 +68,7 @@ private:
     OtaTagStream  ota_upload_tag_;
     String        ota_upload_error_;
     bool          ota_upload_ok_;
+    bool          ota_upload_started_ = false;
 
     void handle_root();
     void handle_get_config();

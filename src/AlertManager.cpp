@@ -404,6 +404,8 @@ String AlertManager::log_to_json() const
 
 bool AlertManager::clear_log()
 {
+    if (LittleFS.exists(ALERTS_LOG_FILE) && !LittleFS.remove(ALERTS_LOG_FILE)) return false;
+
     memset(log_, 0, sizeof(log_));
     log_count_ = 0;
     active_code_[0]  = '\0';
@@ -414,9 +416,6 @@ bool AlertManager::clear_log()
     // не считается показанной — при сохраняющейся неисправности алерт
     // поднимется заново в обоих режимах
     memset(last_trigger_ms_, 0, sizeof(last_trigger_ms_));
-
-    // Удаляем файл журнала (remove() безопасен если файла нет)
-    LittleFS.remove(ALERTS_LOG_FILE);
 
     Serial.println("[Alert] Журнал алертов очищен");
     return true;

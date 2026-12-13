@@ -14,6 +14,7 @@
 #include <mbedtls/gcm.h>
 
 #include "AlertManager.h"
+#include "BuildInfo.h"
 #include "ConfigManager.h"
 #include "DiagnosticMode.h"
 #include "DiagnosticSelection.h"
@@ -35,6 +36,7 @@ static constexpr char UUID_AUTH_CHALLENGE[] = "f0a0b109-9c4e-4b7a-9d1e-2f6c8a3b0
 static constexpr char UUID_HISTORY_STATE[] = "f0a0b10a-9c4e-4b7a-9d1e-2f6c8a3b0001";
 static constexpr char UUID_METRIC_COLOR_RULES[] = "f0a0b10b-9c4e-4b7a-9d1e-2f6c8a3b0001";
 static constexpr char UUID_SETTINGS_DATA[] = "f0a0b10c-9c4e-4b7a-9d1e-2f6c8a3b0001";
+static constexpr char UUID_FIRMWARE_DATA[] = "f0a0b10d-9c4e-4b7a-9d1e-2f6c8a3b0001";
 static constexpr size_t SETTINGS_LIMIT = 4096;
 enum SettingsSection : uint8_t {
     SETTINGS_CONFIG = 1, SETTINGS_CHECKS, SETTINGS_OBD, SETTINGS_WIFI, SETTINGS_RESET, SETTINGS_RESTART,
@@ -151,6 +153,15 @@ class ControlCallbacks : public NimBLECharacteristicCallbacks {
         if (s_manager == nullptr) return;
         const std::string value = characteristic->getValue();
         s_manager->on_control_write(reinterpret_cast<const uint8_t *>(value.data()), value.size());
+    }
+};
+
+class FirmwareCallbacks : public NimBLECharacteristicCallbacks {
+    void onWrite(NimBLECharacteristic *characteristic) override
+    {
+        if (s_manager == nullptr) return;
+        const std::string value = characteristic->getValue();
+        s_manager->on_firmware_write(reinterpret_cast<const uint8_t *>(value.data()), value.size());
     }
 };
 
@@ -278,6 +289,8 @@ bool BleManager::begin()
     settings_characteristic_->setCallbacks(new SettingsCallbacks());
 
     fill_device_info_();
+    auto *firmware = service->createCharacteristic(UUID_FIRMWARE_DATA, NIMBLE_PROPERTY::WRITE);
+    firmware->setCallbacks(new FirmwareCallbacks());
     service->start();
 
     refresh_advertising_(true);
@@ -319,6 +332,7 @@ void BleManager::update(const CanMetrics &metrics, uint32_t now_ms, uint32_t sta
 void BleManager::handle()
 {
     lock_();
+    firmware_update_.tick();
     refresh_advertising_();
     if (settings_restart_pending_ && static_cast<int32_t>(millis() - settings_restart_at_) >= 0) {
         settings_restart_pending_ = false;
@@ -385,6 +399,7 @@ void BleManager::on_connect()
 void BleManager::on_disconnect()
 {
     lock_();
+    firmware_update_.disconnect();
     if (settings_forget_pending_) {
         settings_forget_pending_ = false;
         connected_ = false;
@@ -476,6 +491,7 @@ BleForgetResult BleManager::remove_phone_token_(const char *expected_owner_id)
 
 void BleManager::finish_forget_phone_()
 {
+    firmware_update_.disconnect();
     send_event_(EVENT_TOKENS_CLEARED, 0);
     clear_settings_();
     paired_ = false;
@@ -539,6 +555,44 @@ bool BleManager::command_requires_auth_(uint8_t opcode) const
     return opcode != OP_PAIR_CLAIM && opcode != OP_AUTH;
 }
 
+void BleManager::on_firmware_write(const uint8_t *data, size_t length)
+{
+    lock_();
+    if (connected_ && authenticated_) firmware_update_.receive(data, length);
+    unlock_();
+}
+
+bool BleManager::firmware_update_busy()
+{
+    lock_();
+    const bool busy = firmware_update_.busy();
+    unlock_();
+    return busy;
+}
+
+bool BleManager::clear_alerts()
+{
+    lock_();
+    const bool cleared = clear_alerts_();
+    unlock_();
+    return cleared;
+}
+
+bool BleManager::clear_alerts_()
+{
+    if (!alert_manager.clear_log()) return false;
+    observed_alert_index_ = alert_manager.event_next_index();
+    alert_clear_index_ = alert_next_index_;
+    alert_cursor_ = alert_clear_index_;
+    return true;
+}
+
+uint32_t BleManager::oldest_alert_index_() const
+{
+    const uint32_t oldest = alert_next_index_ > ALERT_RING_SIZE ? alert_next_index_ - ALERT_RING_SIZE : 0;
+    return std::max(oldest, alert_clear_index_);
+}
+
 void BleManager::on_control_write(const uint8_t *data, size_t length)
 {
     if (data == nullptr || length == 0 || length > PROTOCOL_CONTROL_MAX_LEN) return;
@@ -554,8 +608,11 @@ void BleManager::on_control_write(const uint8_t *data, size_t length)
         return;
     }
 
-    if (opcode >= OP_SETTINGS_OPEN && opcode <= OP_SETTINGS_APPLY) {
-        if (settings_command_size_ != 0) {
+    if ((opcode >= OP_SETTINGS_OPEN && opcode <= OP_SETTINGS_APPLY) ||
+        opcode == OP_FIRMWARE_OTA || opcode == OP_CLEAR_ALERTS) {
+        if (settings_command_size_ != 0 ||
+            (opcode != OP_FIRMWARE_OTA && firmware_update_.busy()) ||
+            (opcode == OP_FIRMWARE_OTA && settings_restart_pending_)) {
             send_status_(opcode, RESULT_BUSY);
         } else {
             memcpy(settings_command_, data, length);
@@ -750,8 +807,7 @@ void BleManager::on_control_write(const uint8_t *data, size_t length)
             }
             uint32_t from_index = 0;
             memcpy(&from_index, data + 1, sizeof(from_index));
-            const uint32_t oldest = alert_next_index_ > ALERT_RING_SIZE
-                ? alert_next_index_ - ALERT_RING_SIZE : 0;
+            const uint32_t oldest = oldest_alert_index_();
             alert_cursor_ = from_index < oldest ? oldest : from_index;
             alert_stream_active_ = true;
             send_status_(opcode, RESULT_OK);
@@ -826,6 +882,8 @@ uint8_t BleManager::open_settings_(uint8_t section, bool writing, uint32_t &extr
         case SETTINGS_FIRMWARE:
             doc["version"] = FW_VERSION;
             doc["ssid"] = config.get_str("wifi", "ssid");
+            doc["env"] = BUILD_ENV;
+            doc["bleOta"] = true;
             break;
     }
     if (!doc.isNull()) serializeJson(doc, json);
@@ -925,7 +983,14 @@ void BleManager::handle_settings_()
     const uint8_t *args = settings_command_ + 1;
     uint32_t extra = 0;
     uint8_t result = RESULT_BAD_ARGS;
-    if (opcode == OP_SETTINGS_OPEN) {
+    if (opcode == OP_CLEAR_ALERTS) {
+        if (size == 1 && alert_next_index_ <= 0xFFFFFFu) {
+            result = clear_alerts_() ? RESULT_OK : RESULT_BUSY;
+            if (result == RESULT_OK) extra = alert_clear_index_ << 8;
+        }
+    } else if (opcode == OP_FIRMWARE_OTA) {
+        result = firmware_update_.command(args, size - 1, extra);
+    } else if (opcode == OP_SETTINGS_OPEN) {
         clear_settings_();
         if (size == 3 && args[1] <= 1) result = open_settings_(args[0], args[1] == 1, extra);
     } else if (opcode == OP_SETTINGS_CHUNK && size >= 3 && settings_section_ != 0) {
@@ -1108,8 +1173,7 @@ bool BleManager::history_batch_ready_(uint32_t now_ms)
 
 void BleManager::send_alert_()
 {
-    const uint32_t oldest = alert_next_index_ > ALERT_RING_SIZE
-        ? alert_next_index_ - ALERT_RING_SIZE : 0;
+    const uint32_t oldest = oldest_alert_index_();
     if (alert_cursor_ < oldest) alert_cursor_ = oldest;
     if (alert_cursor_ >= alert_next_index_) {
         alert_stream_active_ = false;
