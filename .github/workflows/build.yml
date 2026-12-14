@@ -230,16 +230,37 @@ jobs:
           cp wt32/partitions.bin release/partitions_s3.bin
           cp wt32/firmware.bin release/firmware_s3.bin
 
-      - name: Attach binaries to the release
-        uses: softprops/action-gh-release@v2
-        with:
-          draft: true
-          body: |
+      - name: Preserve draft release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/firmware-release-notes.md"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            python3 -c '
+          import json, sys
+          for page in json.load(sys.stdin):
+              for release in page:
+                  if release["draft"] and release["tag_name"] == sys.argv[1]:
+                      sys.stdout.buffer.write((release["body"] or "").encode("utf-8"))
+                      sys.exit()
+          ' "$GITHUB_REF_NAME" > "$notes"
+          if [ ! -s "$notes" ]; then
+            cat > "$notes" <<'NOTES'
             **ESP32 + маленький дисплей на отдельных проводах:**
             `bootloader.bin`, `partitions.bin`, `firmware.bin`
 
             **WT32 + большой сенсорный дисплей:**
             `bootloader_s3.bin`, `partitions_s3.bin`, `firmware_s3.bin`
+          NOTES
+          fi
+
+      - name: Attach binaries to the release
+        id: attach
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          body_path: ${{ runner.temp }}/firmware-release-notes.md
           files: |
             release/bootloader.bin
             release/partitions.bin
@@ -247,6 +268,19 @@ jobs:
             release/bootloader_s3.bin
             release/partitions_s3.bin
             release/firmware_s3.bin
+
+      - name: Mark images that support BLE verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.attach.outputs.id }}
+        run: |
+          set -euo pipefail
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets")
+          for name in firmware.bin firmware_s3.bin; do
+            id=$(jq -er --arg name "$name" '.[] | select(.name == $name) | .id' <<< "$assets")
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$id" \
+              -f name="$name" -f label='Kanvex BLE verification v1' --silent
+          done
 
   publish-firmware:
     name: Publish firmware for the web updater

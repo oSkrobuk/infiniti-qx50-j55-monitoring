@@ -675,6 +675,9 @@ void test_firmware_switch_only_accepts_production_of_the_same_board()
     }
     JsonDocument document;
     TEST_ASSERT_FALSE(deserializeJson(document, json));
+    TEST_ASSERT_TRUE(document["capabilities"]["deviceSettings"].as<bool>());
+    TEST_ASSERT_TRUE(document["capabilities"]["bleOta"].as<bool>());
+    TEST_ASSERT_TRUE(document["capabilities"]["clearAlerts"].as<bool>());
 
 #if defined(DISPLAY_WT32_S3)
     const char *other_board = "esp32";
@@ -691,11 +694,13 @@ void test_firmware_switch_only_accepts_production_of_the_same_board()
 
     if (strcmp(BUILD_ENV, mock) == 0) {
         TEST_ASSERT_TRUE(document["bleOtaMockToProduction"].as<bool>());
+        TEST_ASSERT_TRUE(document["capabilities"]["bleOtaMockToProduction"].as<bool>());
         flush_firmware(manager, begin_firmware(manager, true, production));
         settings_command(manager, OP_FIRMWARE_OTA, {3});
         TEST_ASSERT_TRUE(Update.installed);
     } else {
         TEST_ASSERT_TRUE(document["bleOtaMockToProduction"].isNull());
+        TEST_ASSERT_FALSE(document["capabilities"]["bleOtaMockToProduction"].as<bool>());
         flush_firmware(manager, begin_firmware(manager, true, mock), RESULT_BAD_ARGS);
         TEST_ASSERT_FALSE(Update.installed);
     }

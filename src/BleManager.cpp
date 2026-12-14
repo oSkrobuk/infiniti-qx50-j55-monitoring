@@ -885,8 +885,14 @@ uint8_t BleManager::open_settings_(uint8_t section, bool writing, uint32_t &extr
             doc["ssid"] = config.get_str("wifi", "ssid");
             doc["env"] = BUILD_ENV;
             doc["bleOta"] = true;
-            if (ota_ble_production_env(BUILD_ENV) != nullptr) {
-                doc["bleOtaMockToProduction"] = true;
+            {
+                const bool mock_to_production = ota_ble_production_env(BUILD_ENV) != nullptr;
+                if (mock_to_production) doc["bleOtaMockToProduction"] = true;
+                JsonObject capabilities = doc["capabilities"].to<JsonObject>();
+                capabilities["deviceSettings"] = true;
+                capabilities["bleOta"] = true;
+                capabilities["bleOtaMockToProduction"] = mock_to_production;
+                capabilities["clearAlerts"] = true;
             }
             break;
     }
