@@ -1,5 +1,6 @@
 #include "DisplayManager.h"
 
+#include "AlertManager.h"
 #include "ConfigManager.h"
 #include "MetricColors.h"
 
@@ -260,7 +261,7 @@ uint16_t DisplayManager::get_battery_color(float voltage)
 
 uint16_t DisplayManager::get_oil_pressure_color(float pressure, float rpm)
 {
-    return metric_oil_pressure_color(pressure, rpm);
+    return metric_oil_pressure_color(pressure, rpm, alert_manager.engine_ready(rpm));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

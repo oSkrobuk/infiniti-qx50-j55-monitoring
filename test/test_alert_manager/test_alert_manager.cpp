@@ -443,6 +443,61 @@ static void test_battery_check_waits_for_one_second_above_500_rpm(void)
 
 // ── E08: порог давления масла зависит от оборотов ────────────────────────────
 
+static void test_oil_pressure_shutdown_and_restart(void)
+{
+    AlertManager am;
+    CanMetrics m = fresh_metrics();
+    am.update(m, 1000);
+    mock_advance_millis(1000);
+    m = fresh_metrics();
+    m.oil_pressure_volt = 0.74f;
+    am.update(m, 1000);
+    TEST_ASSERT_TRUE(am.engine_ready(m.engine_rpm));
+
+    // Остановка во время подтверждения E08, затем остаются 200 об/мин
+    for (int i = 0; i < 10; ++i) {
+        mock_advance_millis(200);
+        m.engine_rpm = 200.0f;
+        m.engine_rpm_ts = m.oil_pressure_volt_ts = millis();
+        am.update(m, 1000);
+        TEST_ASSERT_FALSE(am.engine_ready(m.engine_rpm));
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, buzzer_alert_count);
+    TEST_ASSERT_EQUAL_UINT32(0, am.event_next_index());
+    TEST_ASSERT_EQUAL_UINT8(0, am.log_count());
+
+    // После запуска заново ждем секунду оборотов, потом подтверждение давления
+    m.engine_rpm = 500.0f;
+    for (int i = 0; i <= 10; ++i) {
+        mock_advance_millis(200);
+        m.engine_rpm_ts = m.oil_pressure_volt_ts = millis();
+        am.update(m, 1000);
+        TEST_ASSERT_EQUAL(i >= 5, am.engine_ready(m.engine_rpm));
+        TEST_ASSERT_EQUAL_UINT32(i == 10 ? 1 : 0, buzzer_alert_count);
+    }
+    TEST_ASSERT_EQUAL_STRING("E08", am.active_code());
+}
+
+static void test_oil_pressure_stale_rpm_resets_wait(void)
+{
+    AlertManager am;
+    CanMetrics m = fresh_metrics();
+    m.oil_pressure_volt = 0.74f;
+    am.update(m, 1000);
+    mock_advance_millis(1000);
+    m.oil_pressure_volt_ts = millis();
+    am.update(m, 1000);
+    TEST_ASSERT_TRUE(am.engine_ready(m.engine_rpm));
+    mock_advance_millis(200);
+    am.update(m, 1000);
+    TEST_ASSERT_FALSE(am.engine_ready(m.engine_rpm));
+    mock_advance_millis(1000);
+    m.engine_rpm_ts = m.oil_pressure_volt_ts = millis();
+    am.update(m, 1000);
+    TEST_ASSERT_FALSE(am.engine_ready(m.engine_rpm));
+    TEST_ASSERT_EQUAL_UINT8(0, am.log_count());
+}
+
 static void test_oil_pressure_low_below_rpm_threshold(void)
 {
     // Ниже 3000 об/мин минимум — 1.4 В
@@ -451,6 +506,8 @@ static void test_oil_pressure_low_below_rpm_threshold(void)
     m.oil_pressure_volt = 1.3f;
 
     AlertManager am;
+    am.update(m);
+    mock_advance_millis(1000);
     update_confirmed(am, m);
 
     TEST_ASSERT_EQUAL_STRING("E08", am.active_code());
@@ -463,6 +520,8 @@ static void test_oil_pressure_ok_below_rpm_threshold(void)
     m.oil_pressure_volt = 1.5f;
 
     AlertManager am;
+    am.update(m);
+    mock_advance_millis(1000);
     update_confirmed(am, m);
 
     TEST_ASSERT_FALSE(am.has_active_alert());
@@ -476,6 +535,8 @@ static void test_oil_pressure_uses_high_threshold_above_rpm_limit(void)
     m.oil_pressure_volt = 2.0f;
 
     AlertManager am;
+    am.update(m);
+    mock_advance_millis(1000);
     update_confirmed(am, m);
 
     TEST_ASSERT_EQUAL_STRING("E08", am.active_code());
@@ -488,6 +549,8 @@ static void test_oil_pressure_ok_above_rpm_limit(void)
     m.oil_pressure_volt = 3.0f;
 
     AlertManager am;
+    am.update(m);
+    mock_advance_millis(1000);
     update_confirmed(am, m);
 
     TEST_ASSERT_FALSE(am.has_active_alert());
@@ -899,6 +962,8 @@ int main(int, char **)
     RUN_TEST(test_battery_high_triggers_e07);
     RUN_TEST(test_battery_check_waits_for_one_second_above_500_rpm);
 
+    RUN_TEST(test_oil_pressure_shutdown_and_restart);
+    RUN_TEST(test_oil_pressure_stale_rpm_resets_wait);
     RUN_TEST(test_oil_pressure_low_below_rpm_threshold);
     RUN_TEST(test_oil_pressure_ok_below_rpm_threshold);
     RUN_TEST(test_oil_pressure_uses_high_threshold_above_rpm_limit);

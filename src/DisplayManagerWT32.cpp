@@ -2,7 +2,9 @@
 
 #include <math.h>
 
+#include "AlertManager.h"
 #include "ConfigManager.h"
+#include "MetricColors.h"
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Константы разметки дисплея 480×320 (альбомная ориентация)
@@ -621,15 +623,7 @@ uint16_t DisplayManagerWT32::get_battery_color(float voltage)
 
 uint16_t DisplayManagerWT32::get_oil_pressure_color(float pressure, float rpm)
 {
-    if (rpm == 0.0f) return 0x07E0;
-    if (pressure == 0.0f) return 0x001F;
-
-    float threshold    = config.get("oil_pressure", "rpm_threshold");
-    float min_pressure = (rpm < threshold)
-        ? config.get("oil_pressure", "min_low")
-        : config.get("oil_pressure", "min_high");
-
-    return (pressure < min_pressure) ? 0xF800 : 0x07E0;
+    return metric_oil_pressure_color(pressure, rpm, alert_manager.engine_ready(rpm));
 }
 
 void DisplayManagerWT32::update_metrics(float coolant, float oil, float coolant_r,

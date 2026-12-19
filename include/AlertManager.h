@@ -90,6 +90,9 @@ public:
     // Вызывать раз в 200 мс: проверяет метрики, при срабатывании — алертит
     void update(const CanMetrics &m, uint32_t stale_ms = UINT32_MAX);
 
+    // Для E06–E08 и индикации давления масла при свежих оборотах
+    bool engine_ready(float rpm) const;
+
     // Возвращает true, если сейчас активен алерт (в течение ALERT_DISPLAY_MS мс)
     bool has_active_alert() const;
 
@@ -152,8 +155,9 @@ private:
     bool     condition_active_[CHECK_COUNT]; // true после подтвержденного срабатывания
     AlertTransition events_[ALERT_EVENT_RING_SIZE];
     uint32_t event_next_index_;
-    uint32_t battery_rpm_ready_since_;
-    bool battery_rpm_ready_;
+    static constexpr float MIN_RUNNING_RPM = 500.0f;
+    uint32_t running_since_;
+    bool tracking_rpm_;
 
     // Загрузить конфиг проверок из файла (defaults если файла нет).
     // missing — сюда пишется true, если в файле не хватает проверок или полей

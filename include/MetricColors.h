@@ -29,4 +29,4 @@ uint16_t metric_poll_time_color(float poll_time, float rpm);
 uint16_t metric_battery_color(float voltage);
 
 // Цвет давления масла: красный если ниже минимума для текущих оборотов
-uint16_t metric_oil_pressure_color(float pressure, float rpm);
+uint16_t metric_oil_pressure_color(float pressure, float rpm, bool engine_ready);

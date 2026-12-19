@@ -199,33 +199,36 @@ static void test_battery_above_green_is_transitional(void)
 
 static void test_oil_pressure_without_data_is_blue(void)
 {
-    TEST_ASSERT_EQUAL_HEX16(COLOR_BLUE, metric_oil_pressure_color(0.0f, 2000.0f));
+    TEST_ASSERT_EQUAL_HEX16(COLOR_BLUE, metric_oil_pressure_color(0.0f, 2000.0f, true));
 }
 
 static void test_oil_pressure_is_green_when_engine_stopped(void)
 {
-    TEST_ASSERT_EQUAL_HEX16(COLOR_GREEN, metric_oil_pressure_color(0.1f, 0.0f));
-    TEST_ASSERT_EQUAL_HEX16(COLOR_GREEN, metric_oil_pressure_color(0.0f, 0.0f));
+    TEST_ASSERT_EQUAL_HEX16(COLOR_GREEN, metric_oil_pressure_color(0.74f, 200.0f, false));
+    TEST_ASSERT_EQUAL_HEX16(COLOR_GREEN, metric_oil_pressure_color(0.74f, 800.0f, false));
+    TEST_ASSERT_EQUAL_HEX16(COLOR_RED, metric_oil_pressure_color(0.74f, 800.0f, true));
+    TEST_ASSERT_EQUAL_HEX16(COLOR_GREEN, metric_oil_pressure_color(0.1f, 0.0f, false));
+    TEST_ASSERT_EQUAL_HEX16(COLOR_GREEN, metric_oil_pressure_color(0.0f, 0.0f, false));
 }
 
 static void test_oil_pressure_uses_low_threshold_below_rpm_limit(void)
 {
     // Ниже 3000 об/мин минимум 1.45 В
-    TEST_ASSERT_EQUAL_HEX16(COLOR_RED,   metric_oil_pressure_color(1.0f, 2000.0f));
-    TEST_ASSERT_EQUAL_HEX16(COLOR_GREEN, metric_oil_pressure_color(2.0f, 2000.0f));
+    TEST_ASSERT_EQUAL_HEX16(COLOR_RED,   metric_oil_pressure_color(1.0f, 2000.0f, true));
+    TEST_ASSERT_EQUAL_HEX16(COLOR_GREEN, metric_oil_pressure_color(2.0f, 2000.0f, true));
 }
 
 static void test_oil_pressure_uses_high_threshold_above_rpm_limit(void)
 {
     // От 3000 об/мин минимум уже 3.1 В — те же 2.0 В становятся красными
-    TEST_ASSERT_EQUAL_HEX16(COLOR_RED,   metric_oil_pressure_color(2.0f, 4000.0f));
-    TEST_ASSERT_EQUAL_HEX16(COLOR_GREEN, metric_oil_pressure_color(3.5f, 4000.0f));
+    TEST_ASSERT_EQUAL_HEX16(COLOR_RED,   metric_oil_pressure_color(2.0f, 4000.0f, true));
+    TEST_ASSERT_EQUAL_HEX16(COLOR_GREEN, metric_oil_pressure_color(3.5f, 4000.0f, true));
 }
 
 static void test_oil_pressure_at_rpm_threshold_uses_high_limit(void)
 {
     // Сравнение строгое (rpm < threshold), ровно на 3000 действует верхний порог
-    TEST_ASSERT_EQUAL_HEX16(COLOR_RED, metric_oil_pressure_color(2.0f, 3000.0f));
+    TEST_ASSERT_EQUAL_HEX16(COLOR_RED, metric_oil_pressure_color(2.0f, 3000.0f, true));
 }
 
 int main(int, char **)
